@@ -75,6 +75,8 @@ export const paymentsIndexes = [
   { key: { appointmentId: 1 }, name: 'idx_appointment' },
   { key: { giftCardId: 1 }, name: 'idx_gift_card' },
   { key: { userId: 1 }, name: 'idx_user' },
+  // Revenue reports (adminService) read "paid payments created in this date window".
+  { key: { status: 1, createdAt: 1 }, name: 'idx_status_created' },
 ];
 
 export function paymentsCollection() {

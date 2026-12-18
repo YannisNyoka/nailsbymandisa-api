@@ -162,9 +162,16 @@ function makeCollection() {
       docs = docs.filter((d) => !matches(d, filter));
       return { deletedCount: before - docs.length };
     },
-    async find(filter = {}) {
+    // Options (e.g. { projection }) are accepted and ignored — the fake always returns
+    // whole documents, which is a superset of any projection, so callers relying on a
+    // projection still see every field they asked for.
+    // eslint-disable-next-line no-unused-vars
+    async find(filter = {}, options = {}) {
       const results = docs.filter((d) => matches(d, filter));
       return { toArray: async () => results };
+    },
+    async countDocuments(filter = {}) {
+      return docs.filter((d) => matches(d, filter)).length;
     },
     _dump: () => docs,
   };

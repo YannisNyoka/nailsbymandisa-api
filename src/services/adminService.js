@@ -4,7 +4,7 @@ import { paymentsCollection } from '../models/payments.js';
 import { loyaltyAccountsCollection } from '../models/loyaltyAccounts.js';
 import { servicesCollection } from '../models/services.js';
 import { employeesCollection } from '../models/employees.js';
-import { usersCollection, toPublicUser } from '../models/users.js';
+import { usersCollection, toPublicUser, PUBLIC_PROJECTION } from '../models/users.js';
 import { ROLES, APPOINTMENT_STATUS, PAYMENT_STATUS, PAYMENT_PURPOSE, PAGINATION } from '../config/constants.js';
 import {
   todayDateString,
@@ -14,12 +14,34 @@ import {
   currentMonthDateStrings,
   periodRangeSoFar,
   sameStretchRangeSoFar,
+  toInstant,
 } from '../utils/businessTime.js';
 import { badRequest, notFound } from '../utils/AppError.js';
 import { listActivity } from './activityLogService.js';
 
 const PAID_STATUSES = [PAYMENT_STATUS.PAID, PAYMENT_STATUS.PARTIALLY_REFUNDED, PAYMENT_STATUS.REFUNDED];
+const ACTIVE_STATUSES = [APPOINTMENT_STATUS.PENDING_PAYMENT, APPOINTMENT_STATUS.CONFIRMED];
 const netCents = (p) => p.amountCents - p.refundedAmountCents;
+
+// ---------------------------------------------------------------------------------------
+// Query helpers.
+//
+// Every report below used to load whole collections (every appointment, payment and
+// client ever) and filter them in application code. With the API and database in
+// different regions that meant shipping the entire history over the network on every
+// dashboard view, getting slower every month. Reports now ask MongoDB only for the date
+// window they display, only the fields they read (projections), and let it count where a
+// number is all that's needed — backed by the status/date indexes in models/*.js.
+// ---------------------------------------------------------------------------------------
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const PAYMENT_PROJECTION = {
+  projection: { amountCents: 1, refundedAmountCents: 1, purpose: 1, createdAt: 1, appointmentId: 1, status: 1 },
+};
+const APPOINTMENT_PROJECTION = {
+  projection: { date: 1, status: 1, serviceIds: 1, employeeId: 1, userId: 1 },
+};
 
 // Shared by every windowed report below — `range` is either a plain day-count (a rolling
 // window of that many days ending today, as this app has always done) or the literal
@@ -32,60 +54,102 @@ function dateStringsForRange(range) {
   return lastNDateStrings(range);
 }
 
-// §4.12 admin overview. Deliberately computed from full collection scans reduced in
-// application code (consistent with every other list/report in this codebase) rather
-// than a Mongo aggregation pipeline — fine at this app's scale, and keeps the fake-db
-// test double usable for these reads too.
+// First/last 'YYYY-MM-DD' of a contiguous list of business-tz date strings.
+function boundsOf(dateStrings) {
+  const sorted = [...dateStrings].sort();
+  return { start: sorted[0], end: sorted[sorted.length - 1] };
+}
+
+// Business-tz calendar days [start, end] -> the real instants bounding them, for querying
+// Date fields such as createdAt.
+function instantWindow(start, end) {
+  return { $gte: toInstant(start, '00:00'), $lt: new Date(toInstant(end, '00:00').getTime() + DAY_MS) };
+}
+
+// IDs of one staff member's appointments — used to scope revenue to their own bookings.
+async function appointmentIdsForEmployee(employeeObjectId) {
+  const docs = await (await appointmentsCollection().find({ employeeId: employeeObjectId }, { projection: { _id: 1 } })).toArray();
+  return docs.map((a) => a._id);
+}
+
+// Paid payments, optionally limited to a business-tz date window [start, end] and/or to a
+// set of appointment IDs. The window is applied in the query (indexed) and re-checked in
+// code with dateStringFor, so a payment's day is always judged in business time.
+async function loadPaidPayments({ start, end, appointmentIds } = {}) {
+  const filter = { status: { $in: PAID_STATUSES } };
+  if (start) filter.createdAt = instantWindow(start, end);
+  if (appointmentIds) filter.appointmentId = { $in: appointmentIds };
+  const payments = await (await paymentsCollection().find(filter, PAYMENT_PROJECTION)).toArray();
+  if (!start) return payments;
+  return payments.filter((p) => {
+    const d = dateStringFor(p.createdAt);
+    return d >= start && d <= end;
+  });
+}
+
+// Appointments whose `date` falls in [start, end], with optional extra filter fields.
+async function loadAppointmentsInRange({ start, end, extra = {} }) {
+  return (await appointmentsCollection().find({ ...extra, date: { $gte: start, $lte: end } }, APPOINTMENT_PROJECTION)).toArray();
+}
+
+async function loadLoyaltyStats() {
+  const accounts = await (await loyaltyAccountsCollection().find({}, { projection: { pointsBalance: 1 } })).toArray();
+  return {
+    loyaltyMemberCount: accounts.length,
+    avgLoyaltyPoints: accounts.length ? Math.round(accounts.reduce((sum, a) => sum + a.pointsBalance, 0) / accounts.length) : null,
+  };
+}
+
+const sumNet = (payments) => payments.reduce((sum, p) => sum + netCents(p), 0);
+const sumNetFor = (payments, purpose) => sumNet(payments.filter((p) => p.purpose === purpose));
+
+// §4.12 admin overview — the always-visible dashboard glance.
 // `employeeId` scopes every figure to one staff member's own bookings/revenue — used for
 // the staff-facing overview (§ staff-scoped admin access), which must never show
 // salon-wide numbers or other staff/clients' activity to a non-admin.
 export async function getOverviewStats({ employeeId } = {}) {
   const today = todayDateString();
   const employeeObjectId = employeeId ? new ObjectId(employeeId) : null;
-  const appointmentsFilter = employeeObjectId ? { employeeId: employeeObjectId } : {};
+  const scope = employeeObjectId ? { employeeId: employeeObjectId } : {};
+  const countAppointments = (filter) => appointmentsCollection().countDocuments({ ...scope, ...filter });
 
-  const [appointments, allPayments, clientCount, recentActivity, loyaltyAccounts] = await Promise.all([
-    (await appointmentsCollection().find(appointmentsFilter)).toArray(),
-    (await paymentsCollection().find({})).toArray(),
-    employeeObjectId ? Promise.resolve(null) : (await usersCollection().find({ role: ROLES.CUSTOMER })).toArray().then((u) => u.length),
+  const [
+    appointmentsToday,
+    upcomingConfirmed,
+    pendingPayment,
+    cancellationsCount,
+    noShowsCount,
+    completedCount,
+    paidPayments,
+    clientCount,
+    recentActivity,
+    loyalty,
+  ] = await Promise.all([
+    countAppointments({ date: today, status: { $in: ACTIVE_STATUSES } }),
+    countAppointments({ date: { $gte: today }, status: APPOINTMENT_STATUS.CONFIRMED }),
+    countAppointments({ status: APPOINTMENT_STATUS.PENDING_PAYMENT }),
+    countAppointments({ status: APPOINTMENT_STATUS.CANCELLED }),
+    countAppointments({ status: APPOINTMENT_STATUS.NO_SHOW }),
+    countAppointments({ status: APPOINTMENT_STATUS.COMPLETED }),
+    // Revenue is salon financial data — never even loaded for a staff-scoped caller (the
+    // fields are withheld from the response below either way).
+    employeeObjectId ? Promise.resolve([]) : loadPaidPayments(),
+    employeeObjectId ? Promise.resolve(null) : usersCollection().countDocuments({ role: ROLES.CUSTOMER }),
     employeeObjectId ? Promise.resolve({ entries: [] }) : listActivity({ page: 1, pageSize: 10 }),
     // Salon-wide membership data, not meaningful scoped to one staff member's own clients.
-    employeeObjectId ? Promise.resolve(null) : (await loyaltyAccountsCollection().find({})).toArray(),
+    employeeObjectId ? Promise.resolve({ loyaltyMemberCount: null, avgLoyaltyPoints: null }) : loadLoyaltyStats(),
   ]);
 
-  // A staff member's revenue only counts payments tied to their own appointments — join
-  // in application code rather than a query per payment, same full-scan style as the rest
-  // of this file.
-  const appointmentIds = new Set(appointments.map((a) => String(a._id)));
-  const payments = employeeObjectId
-    ? allPayments.filter((p) => p.appointmentId && appointmentIds.has(String(p.appointmentId)))
-    : allPayments;
+  const netRevenueCents = sumNet(paidPayments);
 
-  const appointmentsToday = appointments.filter(
-    (a) => a.date === today && [APPOINTMENT_STATUS.PENDING_PAYMENT, APPOINTMENT_STATUS.CONFIRMED].includes(a.status)
-  ).length;
-  const upcomingConfirmed = appointments.filter(
-    (a) => a.date >= today && a.status === APPOINTMENT_STATUS.CONFIRMED
-  ).length;
-  const pendingPayment = appointments.filter((a) => a.status === APPOINTMENT_STATUS.PENDING_PAYMENT).length;
-
-  const paidPayments = payments.filter((p) => PAID_STATUSES.includes(p.status));
-  const netRevenueCents = paidPayments.reduce((sum, p) => sum + netCents(p), 0);
-
-  // "Today" is always a 1-day rolling window (trivially the same as "today" read any
-  // other way); "week"/"month" are calendar-aligned (Monday through today, and the 1st
-  // of the month through today) rather than a rolling 7/30-day lookback — explicit
-  // business decision, matching the same "week"/"month" range values Business Analytics
-  // accepts (dateStringsForRange above).
+  // "Today" is always a 1-day rolling window; "week"/"month" are calendar-aligned (Monday
+  // through today, and the 1st of the month through today) rather than a rolling 7/30-day
+  // lookback — explicit business decision, matching the same "week"/"month" range values
+  // Business Analytics accepts (dateStringsForRange above).
   const todayWindow = new Set(lastNDateStrings(1));
   const weekWindow = new Set(currentWeekDateStrings());
   const monthWindow = new Set(currentMonthDateStrings());
-  const revenueInWindow = (window) =>
-    paidPayments.filter((p) => window.has(dateStringFor(p.createdAt))).reduce((sum, p) => sum + netCents(p), 0);
-
-  const cancellationsCount = appointments.filter((a) => a.status === APPOINTMENT_STATUS.CANCELLED).length;
-  const noShowsCount = appointments.filter((a) => a.status === APPOINTMENT_STATUS.NO_SHOW).length;
-  const completedCount = appointments.filter((a) => a.status === APPOINTMENT_STATUS.COMPLETED).length;
+  const revenueInWindow = (window) => sumNet(paidPayments.filter((p) => window.has(dateStringFor(p.createdAt))));
 
   // Out of every booking that actually reached a final outcome (completed, cancelled or
   // a no-show) — still-pending/upcoming ones aren't a "miss" yet, so they're excluded
@@ -94,20 +158,6 @@ export async function getOverviewStats({ employeeId } = {}) {
   const completionRate = finishedCount > 0 ? Math.round((completedCount / finishedCount) * 100) : null;
 
   const avgBookingValueCents = paidPayments.length > 0 ? Math.round(netRevenueCents / paidPayments.length) : 0;
-
-  const revenueBreakdown = {
-    bookingDepositCents: paidPayments
-      .filter((p) => p.purpose === PAYMENT_PURPOSE.BOOKING_DEPOSIT)
-      .reduce((sum, p) => sum + netCents(p), 0),
-    giftCardPurchaseCents: paidPayments
-      .filter((p) => p.purpose === PAYMENT_PURPOSE.GIFT_CARD_PURCHASE)
-      .reduce((sum, p) => sum + netCents(p), 0),
-  };
-
-  const loyaltyMemberCount = loyaltyAccounts?.length ?? null;
-  const avgLoyaltyPoints = loyaltyAccounts?.length
-    ? Math.round(loyaltyAccounts.reduce((sum, a) => sum + a.pointsBalance, 0) / loyaltyAccounts.length)
-    : null;
 
   return {
     appointmentsToday,
@@ -122,14 +172,19 @@ export async function getOverviewStats({ employeeId } = {}) {
     revenueTodayCents: employeeObjectId ? null : revenueInWindow(todayWindow),
     revenueWeekCents: employeeObjectId ? null : revenueInWindow(weekWindow),
     revenueMonthCents: employeeObjectId ? null : revenueInWindow(monthWindow),
-    revenueBreakdown: employeeObjectId ? null : revenueBreakdown,
+    revenueBreakdown: employeeObjectId
+      ? null
+      : {
+          bookingDepositCents: sumNetFor(paidPayments, PAYMENT_PURPOSE.BOOKING_DEPOSIT),
+          giftCardPurchaseCents: sumNetFor(paidPayments, PAYMENT_PURPOSE.GIFT_CARD_PURCHASE),
+        },
     avgBookingValueCents: employeeObjectId ? null : avgBookingValueCents,
     cancellationsCount,
     noShowsCount,
     completedCount,
     completionRate,
-    loyaltyMemberCount,
-    avgLoyaltyPoints,
+    loyaltyMemberCount: loyalty.loyaltyMemberCount,
+    avgLoyaltyPoints: loyalty.avgLoyaltyPoints,
     recentActivity: recentActivity.entries,
   };
 }
@@ -140,64 +195,50 @@ export async function getOverviewStats({ employeeId } = {}) {
 // the deliberately re-windowable counterpart everything on that page is built from.
 export async function getBusinessSummary({ range = 30, employeeId } = {}) {
   const today = todayDateString();
-  const dateStrings = new Set(dateStringsForRange(range));
+  const { start, end } = boundsOf(dateStringsForRange(range));
   const employeeObjectId = employeeId ? new ObjectId(employeeId) : null;
-  const appointmentsFilter = employeeObjectId ? { employeeId: employeeObjectId } : {};
+  const scope = employeeObjectId ? { employeeId: employeeObjectId } : {};
 
-  const [appointments, allPayments, customers, loyaltyAccounts] = await Promise.all([
-    (await appointmentsCollection().find(appointmentsFilter)).toArray(),
-    (await paymentsCollection().find({})).toArray(),
-    employeeObjectId ? Promise.resolve(null) : (await usersCollection().find({ role: ROLES.CUSTOMER })).toArray(),
-    employeeObjectId ? Promise.resolve(null) : (await loyaltyAccountsCollection().find({})).toArray(),
+  const [inWindow, bookingsToday, paidInWindow, totalClients, newClientsInWindow, loyalty] = await Promise.all([
+    loadAppointmentsInRange({ start, end, extra: scope }),
+    appointmentsCollection().countDocuments({ ...scope, date: today, status: { $in: ACTIVE_STATUSES } }),
+    employeeObjectId ? Promise.resolve([]) : loadPaidPayments({ start, end }),
+    employeeObjectId ? Promise.resolve(null) : usersCollection().countDocuments({ role: ROLES.CUSTOMER }),
+    employeeObjectId
+      ? Promise.resolve(null)
+      : (async () =>
+          (
+            await (
+              await usersCollection().find({ role: ROLES.CUSTOMER, createdAt: instantWindow(start, end) }, { projection: { createdAt: 1 } })
+            ).toArray()
+          ).filter((c) => {
+            const d = dateStringFor(c.createdAt);
+            return d >= start && d <= end;
+          }).length)(),
+    employeeObjectId ? Promise.resolve({ loyaltyMemberCount: null, avgLoyaltyPoints: null }) : loadLoyaltyStats(),
   ]);
 
-  const appointmentIds = new Set(appointments.map((a) => String(a._id)));
-  const payments = employeeObjectId
-    ? allPayments.filter((p) => p.appointmentId && appointmentIds.has(String(p.appointmentId)))
-    : allPayments;
-  const paidPayments = payments.filter((p) => PAID_STATUSES.includes(p.status));
-  const paidInWindow = paidPayments.filter((p) => dateStrings.has(dateStringFor(p.createdAt)));
-  const combinedRevenueCents = paidInWindow.reduce((sum, p) => sum + netCents(p), 0);
-
-  const inWindow = appointments.filter((a) => dateStrings.has(a.date));
-  const bookingsToday = appointments.filter(
-    (a) => a.date === today && [APPOINTMENT_STATUS.PENDING_PAYMENT, APPOINTMENT_STATUS.CONFIRMED].includes(a.status)
-  ).length;
+  const countStatus = (status) => inWindow.filter((a) => a.status === status).length;
   const bookingsInWindow = inWindow.filter((a) => a.status !== APPOINTMENT_STATUS.CANCELLED).length;
-  const completedCount = inWindow.filter((a) => a.status === APPOINTMENT_STATUS.COMPLETED).length;
-  const cancelledCount = inWindow.filter((a) => a.status === APPOINTMENT_STATUS.CANCELLED).length;
-  const noShowsCount = inWindow.filter((a) => a.status === APPOINTMENT_STATUS.NO_SHOW).length;
-  const upcomingCount = inWindow.filter((a) =>
-    [APPOINTMENT_STATUS.PENDING_PAYMENT, APPOINTMENT_STATUS.CONFIRMED].includes(a.status)
-  ).length;
+  const completedCount = countStatus(APPOINTMENT_STATUS.COMPLETED);
+  const cancelledCount = countStatus(APPOINTMENT_STATUS.CANCELLED);
+  const noShowsCount = countStatus(APPOINTMENT_STATUS.NO_SHOW);
+  const upcomingCount = inWindow.filter((a) => ACTIVE_STATUSES.includes(a.status)).length;
   const finishedCount = completedCount + cancelledCount + noShowsCount;
   const completionRate = finishedCount > 0 ? Math.round((completedCount / finishedCount) * 100) : null;
-
-  const revenueBreakdown = {
-    bookingDepositCents: paidInWindow
-      .filter((p) => p.purpose === PAYMENT_PURPOSE.BOOKING_DEPOSIT)
-      .reduce((sum, p) => sum + netCents(p), 0),
-    giftCardPurchaseCents: paidInWindow
-      .filter((p) => p.purpose === PAYMENT_PURPOSE.GIFT_CARD_PURCHASE)
-      .reduce((sum, p) => sum + netCents(p), 0),
-  };
-
-  const totalClients = customers?.length ?? null;
-  const newClientsInWindow = customers
-    ? customers.filter((c) => dateStrings.has(dateStringFor(c.createdAt))).length
-    : null;
-  const loyaltyMemberCount = loyaltyAccounts?.length ?? null;
-  const avgLoyaltyPoints = loyaltyAccounts?.length
-    ? Math.round(loyaltyAccounts.reduce((sum, a) => sum + a.pointsBalance, 0) / loyaltyAccounts.length)
-    : null;
 
   return {
     range,
     // Revenue is salon financial data, not staff-facing operational info — withheld
     // entirely for a staff-scoped caller (not just narrowed to their own bookings), so
     // it's never in the response at all, not just hidden by the admin UI.
-    combinedRevenueCents: employeeObjectId ? null : combinedRevenueCents,
-    revenueBreakdown: employeeObjectId ? null : revenueBreakdown,
+    combinedRevenueCents: employeeObjectId ? null : sumNet(paidInWindow),
+    revenueBreakdown: employeeObjectId
+      ? null
+      : {
+          bookingDepositCents: sumNetFor(paidInWindow, PAYMENT_PURPOSE.BOOKING_DEPOSIT),
+          giftCardPurchaseCents: sumNetFor(paidInWindow, PAYMENT_PURPOSE.GIFT_CARD_PURCHASE),
+        },
     bookingsToday,
     bookingsInWindow,
     completedCount,
@@ -207,8 +248,8 @@ export async function getBusinessSummary({ range = 30, employeeId } = {}) {
     completionRate,
     totalClients,
     newClientsInWindow,
-    loyaltyMemberCount,
-    avgLoyaltyPoints,
+    loyaltyMemberCount: loyalty.loyaltyMemberCount,
+    avgLoyaltyPoints: loyalty.avgLoyaltyPoints,
   };
 }
 
@@ -225,29 +266,24 @@ const GROWTH_UNITS = new Set(['week', 'month', 'year']);
 export async function getBusinessGrowth({ unit = 'week' } = {}) {
   if (!GROWTH_UNITS.has(unit)) throw badRequest(`Unknown growth unit: ${unit}`);
 
-  const [appointments, allPayments, customers] = await Promise.all([
-    (await appointmentsCollection().find({})).toArray(),
-    (await paymentsCollection().find({})).toArray(),
-    (await usersCollection().find({ role: ROLES.CUSTOMER })).toArray(),
+  // Everything this panel reads lies between the start of the oldest trend period (7
+  // periods ago) and today — only that span is loaded.
+  const start = periodRangeSoFar(unit, 7).start;
+  const end = periodRangeSoFar(unit, 0).end;
+
+  const [appointments, paidPayments, customers] = await Promise.all([
+    loadAppointmentsInRange({ start, end, extra: { status: { $nin: [APPOINTMENT_STATUS.CANCELLED] } } }),
+    loadPaidPayments({ start, end }),
+    (async () =>
+      (await usersCollection().find({ role: ROLES.CUSTOMER, createdAt: instantWindow(start, end) }, { projection: { createdAt: 1 } })).toArray())(),
   ]);
-  const paidPayments = allPayments.filter((p) => PAID_STATUSES.includes(p.status));
+  const paymentDays = paidPayments.map((p) => ({ day: dateStringFor(p.createdAt), cents: netCents(p) }));
+  const customerDays = customers.map((c) => dateStringFor(c.createdAt));
 
-  const revenueInRange = (start, end) =>
-    paidPayments
-      .filter((p) => {
-        const d = dateStringFor(p.createdAt);
-        return d >= start && d <= end;
-      })
-      .reduce((sum, p) => sum + netCents(p), 0);
-
-  const bookingsInRange = (start, end) =>
-    appointments.filter((a) => a.date >= start && a.date <= end && a.status !== APPOINTMENT_STATUS.CANCELLED).length;
-
-  const newCustomersInRange = (start, end) =>
-    customers.filter((c) => {
-      const d = dateStringFor(c.createdAt);
-      return d >= start && d <= end;
-    }).length;
+  const revenueInRange = (s, e) => paymentDays.filter(({ day }) => day >= s && day <= e).reduce((sum, p) => sum + p.cents, 0);
+  const bookingsInRange = (s, e) =>
+    appointments.filter((a) => a.date >= s && a.date <= e && a.status !== APPOINTMENT_STATUS.CANCELLED).length;
+  const newCustomersInRange = (s, e) => customerDays.filter((d) => d >= s && d <= e).length;
 
   // sameStretchValue === 0 means there's nothing from last period to meaningfully compare
   // against (not "infinite growth") — surfaced as growthPct: null, which the UI reads as
@@ -270,8 +306,8 @@ export async function getBusinessGrowth({ unit = 'week' } = {}) {
   function trendFor(valueInRange) {
     const points = [];
     for (let i = 7; i >= 0; i -= 1) {
-      const { start, end } = periodRangeSoFar(unit, i);
-      points.push({ periodStart: start, value: valueInRange(start, end), isCurrent: i === 0 });
+      const { start: s, end: e } = periodRangeSoFar(unit, i);
+      points.push({ periodStart: s, value: valueInRange(s, e), isCurrent: i === 0 });
     }
     return points;
   }
@@ -291,22 +327,21 @@ export async function getBusinessGrowth({ unit = 'week' } = {}) {
 
 // §SEO-analytics-followup — "which services/staff/clients actually drive the business,"
 // not just aggregate totals. All three below share the same non-cancelled-bookings
-// window as the trend charts (dateStringsForRange), full-scan-then-reduce like everything
-// else in this file.
+// window as the trend charts (dateStringsForRange).
 export async function getTopServices({ range = 30, limit = 8, employeeId } = {}) {
-  const dateStrings = new Set(dateStringsForRange(range));
+  const { start, end } = boundsOf(dateStringsForRange(range));
   const employeeObjectId = employeeId ? new ObjectId(employeeId) : null;
-  const filter = employeeObjectId ? { employeeId: employeeObjectId } : {};
+  const extra = { status: { $nin: [APPOINTMENT_STATUS.CANCELLED] }, ...(employeeObjectId ? { employeeId: employeeObjectId } : {}) };
 
   const [appointments, services] = await Promise.all([
-    (await appointmentsCollection().find(filter)).toArray(),
-    (await servicesCollection().find({})).toArray(),
+    loadAppointmentsInRange({ start, end, extra }),
+    (async () => (await servicesCollection().find({}, { projection: { name: 1 } })).toArray())(),
   ]);
   const serviceById = new Map(services.map((s) => [String(s._id), s.name]));
 
   const counts = new Map();
   for (const a of appointments) {
-    if (a.status === APPOINTMENT_STATUS.CANCELLED || !dateStrings.has(a.date)) continue;
+    if (a.status === APPOINTMENT_STATUS.CANCELLED) continue;
     for (const serviceId of a.serviceIds) {
       const key = String(serviceId);
       counts.set(key, (counts.get(key) || 0) + 1);
@@ -324,16 +359,16 @@ export async function getTopServices({ range = 30, limit = 8, employeeId } = {})
 // Admin-only (never staff-scoped) — comparing headcount across staff is exactly the
 // cross-staff visibility a staff account must never get (§ staff-scoped admin access).
 export async function getStaffBookingsBreakdown({ range = 30 } = {}) {
-  const dateStrings = new Set(dateStringsForRange(range));
+  const { start, end } = boundsOf(dateStringsForRange(range));
   const [appointments, employees] = await Promise.all([
-    (await appointmentsCollection().find({})).toArray(),
-    (await employeesCollection().find({})).toArray(),
+    loadAppointmentsInRange({ start, end, extra: { status: { $nin: [APPOINTMENT_STATUS.CANCELLED] } } }),
+    (async () => (await employeesCollection().find({}, { projection: { name: 1 } })).toArray())(),
   ]);
   const employeeById = new Map(employees.map((e) => [String(e._id), e.name]));
 
   const counts = new Map();
   for (const a of appointments) {
-    if (a.status === APPOINTMENT_STATUS.CANCELLED || !dateStrings.has(a.date)) continue;
+    if (a.status === APPOINTMENT_STATUS.CANCELLED) continue;
     const key = String(a.employeeId);
     counts.set(key, (counts.get(key) || 0) + 1);
   }
@@ -345,9 +380,11 @@ export async function getStaffBookingsBreakdown({ range = 30 } = {}) {
   return { range, items };
 }
 
-// Admin-only — ranks the whole client base, not one staff member's own clients.
+// Admin-only — ranks the whole client base, not one staff member's own clients. All-time
+// by design, so it still reads every booking — but only each one's userId, not the
+// whole document.
 export async function getTopClients({ limit = 5 } = {}) {
-  const appointments = await (await appointmentsCollection().find({})).toArray();
+  const appointments = await (await appointmentsCollection().find({ userId: { $nin: [null] } }, { projection: { userId: 1 } })).toArray();
   const counts = new Map();
   for (const a of appointments) {
     if (!a.userId) continue;
@@ -361,7 +398,12 @@ export async function getTopClients({ limit = 5 } = {}) {
     .map(([id]) => id);
   if (topIds.length === 0) return { items: [] };
 
-  const users = await (await usersCollection().find({ _id: { $in: topIds.map((id) => new ObjectId(id)) } })).toArray();
+  const users = await (
+    await usersCollection().find(
+      { _id: { $in: topIds.map((id) => new ObjectId(id)) } },
+      { projection: { firstName: 1, lastName: 1, email: 1 } }
+    )
+  ).toArray();
   const userById = new Map(users.map((u) => [String(u._id), u]));
 
   const items = topIds
@@ -380,21 +422,16 @@ const TREND_METRICS = new Set(['revenue', 'bookings']);
 // §4.12 admin overview charts. `range` windows the x-axis — either a rolling day-count
 // (365 → Year in the UI) or the calendar-aligned 'week'/'month' (→ Week/Month in the
 // UI, dateStringsForRange above); bucketing is by the appointment's own `date` for
-// bookings, and by payment `createdAt` (business-tz) for revenue — same
-// full-scan-then-reduce style as getOverviewStats(), fine at this app's scale.
+// bookings, and by payment `createdAt` (business-tz) for revenue.
 export async function getTrend({ metric, range = 7, employeeId }) {
   if (!TREND_METRICS.has(metric)) throw badRequest(`Unknown trend metric: ${metric}`);
   const dateStrings = dateStringsForRange(range);
+  const { start, end } = boundsOf(dateStrings);
   const employeeObjectId = employeeId ? new ObjectId(employeeId) : null;
-  const appointmentsFilter = employeeObjectId ? { employeeId: employeeObjectId } : {};
 
   if (metric === 'revenue') {
-    const scopedAppointmentIds = employeeObjectId
-      ? new Set((await (await appointmentsCollection().find(appointmentsFilter)).toArray()).map((a) => String(a._id)))
-      : null;
-    const payments = (await (await paymentsCollection().find({})).toArray()).filter(
-      (p) => PAID_STATUSES.includes(p.status) && (!scopedAppointmentIds || (p.appointmentId && scopedAppointmentIds.has(String(p.appointmentId))))
-    );
+    const appointmentIds = employeeObjectId ? await appointmentIdsForEmployee(employeeObjectId) : undefined;
+    const payments = await loadPaidPayments({ start, end, appointmentIds });
     const byDate = new Map(dateStrings.map((d) => [d, 0]));
     for (const p of payments) {
       const d = dateStringFor(p.createdAt);
@@ -403,20 +440,27 @@ export async function getTrend({ metric, range = 7, employeeId }) {
     return { metric, range, points: dateStrings.map((date) => ({ date, revenueCents: byDate.get(date) })) };
   }
 
-  const appointments = await (await appointmentsCollection().find(appointmentsFilter)).toArray();
+  const appointments = await loadAppointmentsInRange({ start, end, extra: employeeObjectId ? { employeeId: employeeObjectId } : {} });
   const byDate = new Map(dateStrings.map((d) => [d, { booked: 0, cancelled: 0, completed: 0 }]));
   for (const a of appointments) {
     const bucket = byDate.get(a.date);
     if (!bucket) continue;
     if (a.status === APPOINTMENT_STATUS.CANCELLED) bucket.cancelled += 1;
     else if (a.status === APPOINTMENT_STATUS.COMPLETED) bucket.completed += 1;
-    else if ([APPOINTMENT_STATUS.PENDING_PAYMENT, APPOINTMENT_STATUS.CONFIRMED].includes(a.status)) bucket.booked += 1;
+    else if (ACTIVE_STATUSES.includes(a.status)) bucket.booked += 1;
   }
   return { metric, range, points: dateStrings.map((date) => ({ date, ...byDate.get(date) })) };
 }
 
 export async function listClients({ page = 1, pageSize = PAGINATION.DEFAULT_LIMIT, search } = {}) {
-  let all = await (await usersCollection().find({ role: ROLES.CUSTOMER })).toArray();
+  // Only the fields the directory shows/searches/sorts on — never password hashes or
+  // other account internals, and far less data over the wire per client.
+  let all = await (
+    await usersCollection().find(
+      { role: ROLES.CUSTOMER },
+      { projection: PUBLIC_PROJECTION }
+    )
+  ).toArray();
   if (search) {
     const needle = search.trim().toLowerCase();
     all = all.filter((u) => `${u.firstName} ${u.lastName} ${u.email}`.toLowerCase().includes(needle));
@@ -431,15 +475,14 @@ export async function listClients({ page = 1, pageSize = PAGINATION.DEFAULT_LIMI
   const pageOfClients = sorted.slice(start, start + pageSize);
 
   // Joined stats only computed for the page actually being shown, not the whole customer
-  // base — cheap even at this app's full-scan-then-reduce style since it's bounded by
-  // pageSize, unlike the collection-wide scans elsewhere in this file.
+  // base — bounded by pageSize.
   const clientIds = pageOfClients.map((c) => c._id);
   const [allAppointments, allLoyaltyAccounts] = await Promise.all([
     clientIds.length
-      ? (await appointmentsCollection().find({ userId: { $in: clientIds } })).toArray()
+      ? (await appointmentsCollection().find({ userId: { $in: clientIds } }, { projection: { userId: 1, date: 1 } })).toArray()
       : Promise.resolve([]),
     clientIds.length
-      ? (await loyaltyAccountsCollection().find({ userId: { $in: clientIds } })).toArray()
+      ? (await loyaltyAccountsCollection().find({ userId: { $in: clientIds } }, { projection: { userId: 1, pointsBalance: 1 } })).toArray()
       : Promise.resolve([]),
   ]);
   const loyaltyByUser = new Map(allLoyaltyAccounts.map((a) => [String(a.userId), a.pointsBalance]));

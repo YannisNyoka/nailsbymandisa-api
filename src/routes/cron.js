@@ -6,10 +6,11 @@ import * as paymentsService from '../services/paymentsService.js';
 import { env } from '../config/env.js';
 import { unauthorized } from '../utils/AppError.js';
 import { cronLimiter } from '../middleware/rateLimit.js';
+import { runScheduledJobs } from '../jobs/scheduler.js';
 
 export const router = Router();
 
-// Authenticates a scheduled job (.github/workflows/reminders.yml), not a person — a
+// Authenticates a scheduled job (.github/workflows/scheduled-jobs.yml), not a person — a
 // shared secret in a header, timing-safe compared, same pattern as the Yoco webhook
 // signature check (config/yocoClient.js). Deliberately outside the admin JWT/permission
 // system: there's no logged-in user driving this, just an external cron call.
@@ -22,6 +23,18 @@ function requireCronSecret(req, res, next) {
   if (!valid) return next(unauthorized());
   next();
 }
+
+// All four jobs in their safe order (jobs/scheduler.js) — what the external trigger
+// (.github/workflows/scheduled-jobs.yml) calls, so it's one request per run. Each job's
+// own failure is reported in the body rather than failing the whole call; a 500 here
+// means the pass itself couldn't run.
+router.post('/run-all', cronLimiter, requireCronSecret, async (req, res, next) => {
+  try {
+    res.json(await runScheduledJobs());
+  } catch (err) {
+    next(err);
+  }
+});
 
 router.post('/reminders', cronLimiter, requireCronSecret, async (req, res, next) => {
   try {
@@ -58,7 +71,7 @@ router.post('/complete-past-appointments', cronLimiter, requireCronSecret, async
 // any that actually completed — the same fallback paymentsService.reconcilePendingPayment
 // already runs when a customer's own browser polls the confirmation page, but run here on
 // a schedule so a genuinely-paid booking still gets confirmed even if nobody's browser is
-// around to ask. Runs every minute (see .github/workflows/reconcile-pending-payments.yml)
+// around to ask. Runs every few minutes (jobs/scheduler.js, plus run-all above)
 // — comfortably inside expire-unpaid-appointments' 5-hour deletion window — so a
 // genuinely-paid booking has every chance to get confirmed well before that job would
 // otherwise delete it as abandoned.

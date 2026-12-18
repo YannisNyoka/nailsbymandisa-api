@@ -1,5 +1,6 @@
 import { createApp } from './app.js';
-import { env } from './config/env.js';
+import { env, isTest } from './config/env.js';
+import { startScheduler, stopScheduler } from './jobs/scheduler.js';
 import { logger } from './config/logger.js';
 import { connectDb, closeDb } from './config/db.js';
 import { applySchemaValidation } from './models/validation.js';
@@ -18,8 +19,15 @@ async function main() {
     logger.info({ port: env.PORT, env: env.NODE_ENV }, 'nailsbymandisa API listening');
   });
 
+  // Reminders, unpaid cleanup, auto-complete and payment reconciliation — see
+  // jobs/scheduler.js for why this runs in-process as well as via POST /api/cron/*.
+  if (env.SCHEDULER_ENABLED && !isTest) {
+    startScheduler({ intervalMs: env.SCHEDULER_INTERVAL_MINUTES * 60_000 });
+  }
+
   const shutdown = async (signal) => {
     logger.info({ signal }, 'Shutting down');
+    stopScheduler();
     server.close(async () => {
       await closeDb();
       process.exit(0);

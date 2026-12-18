@@ -69,3 +69,23 @@ describe('POST /api/cron/reconcile-pending-payments', () => {
     expect(res.body).toEqual({ scannedCount: 0, confirmedCount: 0 });
   });
 });
+
+describe('POST /api/cron/run-all', () => {
+  it('rejects a request with no secret header', async () => {
+    const res = await request(app).post('/api/cron/run-all');
+    expect(res.status).toBe(401);
+  });
+
+  it('runs all four jobs, in their safe order, with the correct secret', async () => {
+    const res = await request(app).post('/api/cron/run-all').set('X-Cron-Secret', env.CRON_SECRET);
+    expect(res.status).toBe(200);
+    expect(Object.keys(res.body)).toEqual([
+      'reconcile-pending-payments',
+      'expire-unpaid-appointments',
+      'complete-past-appointments',
+      'reminders',
+    ]);
+    expect(Object.values(res.body).every((r) => r.ok)).toBe(true);
+    expect(res.body.reminders.result).toEqual({ sent: 0 });
+  });
+});

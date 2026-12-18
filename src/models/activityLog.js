@@ -20,7 +20,19 @@ export const activityLogJsonSchema = {
   },
 };
 
-export const activityLogIndexes = [{ key: { createdAt: -1 }, name: 'idx_created' }];
+// How long activity entries are kept. Older ones are deleted automatically by MongoDB
+// itself (a TTL index — its background monitor runs about once a minute), not by app
+// code, so no scheduled job is needed and nothing has to be awake for it to happen. The
+// feed is a recent-activity view; nothing in the app reads entries this old.
+export const ACTIVITY_RETENTION_DAYS = 30;
+
+export const activityLogIndexes = [
+  {
+    key: { createdAt: -1 },
+    name: 'idx_created',
+    expireAfterSeconds: ACTIVITY_RETENTION_DAYS * 24 * 60 * 60,
+  },
+];
 
 export function activityLogCollection() {
   return getDb().collection(COLLECTION);

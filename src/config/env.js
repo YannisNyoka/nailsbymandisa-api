@@ -88,7 +88,16 @@ const envSchema = z
     // unrelated customers with the same `ip`, raise this to match the X-Forwarded-For chain.
     TRUST_PROXY: z.coerce.number().int().min(0).max(5).default(1),
 
-    LOG_LEVEL:z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+    // In-process scheduler for reminders / unpaid cleanup / auto-complete / payment
+    // reconciliation (src/jobs/scheduler.js). On by default — set to 'false' only if
+    // something else is guaranteed to call POST /api/cron/* instead. Minutes between passes.
+    SCHEDULER_ENABLED: z
+      .enum(['true', 'false'])
+      .default('true')
+      .transform((v) => v === 'true'),
+    SCHEDULER_INTERVAL_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
+
+    LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   })
   .superRefine((val, ctx) => {
     if (val.NODE_ENV === 'production') {

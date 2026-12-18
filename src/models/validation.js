@@ -64,7 +64,7 @@ async function ensureCollection(db, name, validator, indexes) {
 // appointments from holding a slot). Drop any same-named index whose live definition no
 // longer matches before recreating it, so an index definition can evolve across deploys
 // without a manual one-off migration run against the production database.
-async function syncIndexes(collection, desiredIndexes) {
+export async function syncIndexes(collection, desiredIndexes) {
   const existingIndexes = await collection.indexes();
   for (const desired of desiredIndexes) {
     const existing = existingIndexes.find((idx) => idx.name === desired.name);
@@ -76,11 +76,15 @@ async function syncIndexes(collection, desiredIndexes) {
   await collection.createIndexes(desiredIndexes);
 }
 
-function indexDefinitionMatches(existing, desired) {
+// expireAfterSeconds is compared too: turning an existing index into a TTL index (as
+// activityLog.js's idx_created was, for automatic 30-day cleanup) or changing its expiry
+// is also a "same name, different options" change that createIndexes() would reject.
+export function indexDefinitionMatches(existing, desired) {
   return (
     JSON.stringify(existing.key) === JSON.stringify(desired.key) &&
     JSON.stringify(existing.partialFilterExpression ?? null) === JSON.stringify(desired.partialFilterExpression ?? null) &&
-    Boolean(existing.unique) === Boolean(desired.unique)
+    Boolean(existing.unique) === Boolean(desired.unique) &&
+    (existing.expireAfterSeconds ?? null) === (desired.expireAfterSeconds ?? null)
   );
 }
 

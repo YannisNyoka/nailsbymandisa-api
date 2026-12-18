@@ -519,20 +519,26 @@ signature and never-throws behavior, just backed by the Resend SDK now. Free tie
   (`appointments.reminderSentAt`, a new field), emails each one once, and atomically
   claims it first so it's safe to call as often/late as a scheduler likes.
 
-**Why an external cron, not an in-process timer:** Render's free web-service tier spins
-down after inactivity, so a `setInterval`/`node-cron` loop living inside the API process
-wouldn't reliably fire on schedule while asleep. Instead, `.github/workflows/reminders.yml`
-(this repo's GitHub Actions, free) calls `POST /api/cron/reminders` hourly — the call
-itself also wakes the dyno if needed. That route is authenticated by a shared secret
-(`CRON_SECRET`, timing-safe compared, same pattern as the Yoco webhook signature check)
-sent as the `X-Cron-Secret` header — deliberately outside the admin JWT/permission system
-since there's no logged-in person driving it. The same pattern powers a second, more
-frequent job — `.github/workflows/expire-unpaid-appointments.yml` calls
-`POST /api/cron/expire-unpaid-appointments` every 5 minutes (see "only a paid appointment
-holds a slot" above).
+**How the scheduled jobs run.** Four periodic jobs keep the app correct: payment
+reconciliation (confirms bookings whose Yoco webhook was lost), unpaid-booking cleanup,
+auto-completing past appointments, and reminder emails. They originally depended only on
+GitHub workflows (`reminders.yml`, `expire-unpaid-appointments.yml`,
+`reconcile-pending-payments.yml`) that were never actually added to the repo, so none of
+them ran. They now run two ways, and every job is safe to run twice:
+
+1. **In-process** (`src/jobs/scheduler.js`): every `SCHEDULER_INTERVAL_MINUTES` (default
+   5) while the API is awake, in a fixed order (reconcile before expiring, so a paid
+   booking is never deleted). On by default; `SCHEDULER_ENABLED=false` turns it off.
+2. **External backup** (`.github/workflows/scheduled-jobs.yml`): every 30 minutes calls
+   `POST /api/cron/run-all`, which wakes a sleeping Render free-tier server and runs one
+   pass. Authenticated by `CRON_SECRET` in the `X-Cron-Secret` header (timing-safe
+   compared, outside the admin JWT system). 30 minutes keeps a private repo within
+   GitHub's free Actions minutes.
+
+The individual `POST /api/cron/{reminders,expire-unpaid-appointments,complete-past-appointments,reconcile-pending-payments}`
+routes still exist for running one job by hand.
 
 **To finish deploying this:** set `RESEND_API_KEY`, `EMAIL_FROM`, and `CRON_SECRET` on
-Render (same value for `CRON_SECRET` as below); then add two repo secrets on GitHub —
-`API_URL` (the deployed API's base URL) and `CRON_SECRET` (must match Render's value) —
-so the scheduled workflow can authenticate. The workflow also has a manual
-`workflow_dispatch` trigger for testing it on demand from the Actions tab.
+Render; then add two repository secrets on GitHub — `API_URL` (the API's public address,
+e.g. `https://nailsbymandisa-api.onrender.com`) and `CRON_SECRET` (exactly Render's
+value). Test it with "Run workflow" on the Actions tab.

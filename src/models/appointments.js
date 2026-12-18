@@ -91,6 +91,8 @@ export const appointmentsIndexes = [
     name: 'idx_reminder_candidates',
     partialFilterExpression: { status: APPOINTMENT_STATUS.CONFIRMED },
   },
+  // Status counts / unpaid list / per-status date windows (adminService, admin lists).
+  { key: { status: 1, date: 1 }, name: 'idx_status_date' },
 ];
 
 export function appointmentsCollection() {

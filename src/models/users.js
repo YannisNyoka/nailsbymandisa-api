@@ -35,6 +35,8 @@ export const usersJsonSchema = {
 export const usersIndexes = [
   { key: { email: 1 }, unique: true, name: 'uniq_email' },
   { key: { referralCode: 1 }, unique: true, sparse: true, name: 'uniq_referral_code' },
+  // Client counts / "new clients in this window" reports (adminService).
+  { key: { role: 1, createdAt: 1 }, name: 'idx_role_created' },
 ];
 
 export function usersCollection() {

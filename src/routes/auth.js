@@ -3,7 +3,15 @@ import { z } from 'zod';
 import * as authService from '../services/authService.js';
 import { validate } from '../middleware/validate.js';
 import { authenticate } from '../middleware/auth.js';
-import { authLimiter, refreshLimiter, passwordResetLimiter } from '../middleware/rateLimit.js';
+import {
+  authLimiter,
+  loginAccountLimiter,
+  loginIpLimiter,
+  registerLimiter,
+  refreshLimiter,
+  refreshIpLimiter,
+  passwordResetLimiter,
+} from '../middleware/rateLimit.js';
 
 export const router = Router();
 
@@ -18,7 +26,7 @@ const registerSchema = z.object({
   referralCode: z.string().min(1).max(20).optional(),
 });
 
-router.post('/register', authLimiter, validate(registerSchema), async (req, res, next) => {
+router.post('/register', registerLimiter, validate(registerSchema), async (req, res, next) => {
   try {
     const { user, accessToken, refreshToken, welcomeDiscountCode } = await authService.register(req.body);
     res.status(201).json({ user, accessToken, refreshToken, welcomeDiscountCode });
@@ -32,7 +40,7 @@ const loginSchema = z.object({
   password: z.string().min(1),
 });
 
-router.post('/login', authLimiter, validate(loginSchema), async (req, res, next) => {
+router.post('/login', loginIpLimiter, loginAccountLimiter, validate(loginSchema), async (req, res, next) => {
   try {
     const { user, accessToken, refreshToken } = await authService.login(req.body);
     res.json({ user, accessToken, refreshToken });
@@ -51,7 +59,7 @@ router.post('/login', authLimiter, validate(loginSchema), async (req, res, next)
 // JS-can-never-read-it protection for that reliability.
 const refreshSchema = z.object({ refreshToken: z.string().min(1) });
 
-router.post('/refresh', refreshLimiter, validate(refreshSchema), async (req, res, next) => {
+router.post('/refresh', refreshIpLimiter, refreshLimiter, validate(refreshSchema), async (req, res, next) => {
   try {
     const { user, accessToken, refreshToken } = await authService.refresh({ rawRefreshToken: req.body.refreshToken });
     res.json({ user, accessToken, refreshToken });

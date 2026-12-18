@@ -6,7 +6,12 @@ import * as defaultYoco from '../config/yocoClient.js';
 import { createClientNotification } from './clientNotificationsService.js';
 import { logActivity } from './activityLogService.js';
 import { checkSlotBookable, cancelUnviableAppointment, resolveClientName } from './bookingService.js';
-import { timeRangesOverlap } from '../utils/businessTime.js';
+import { timeRangesOverlap, toInstant } from '../utils/businessTime.js';
+import { servicesCollection } from '../models/services.js';
+import { employeesCollection } from '../models/employees.js';
+import { logger } from '../config/logger.js';
+import { buildBookingConfirmationEmail } from '../emails/appointmentEmails.js';
+import { buildGiftCardEmail } from '../emails/giftCardEmail.js';
 import { awardPoints, previewRedemption, redeemPoints, creditBackPoints } from './loyaltyService.js';
 import { completeReferralIfPending } from './referralService.js';
 import { getSettings } from './settingsService.js';
@@ -288,38 +293,68 @@ export async function initiateBookingDepositPayment({
   return getPayment(insertedId);
 }
 
-async function sendBookingConfirmationEmail(appointment) {
-  const identity = appointment.userId
-    ? await usersCollection().findOne({ _id: appointment.userId })
-    : appointment.guestInfo;
-  const to = identity?.email;
-  if (!to) return;
-  const firstName = appointment.userId ? identity.firstName : identity.name;
-  await sendMail({
-    to,
-    subject: 'Your NailsByMandisa booking is confirmed',
-    html: `<p>Hi ${firstName},</p><p>Your booking on ${appointment.date} at ${appointment.startTime} is confirmed. We look forward to seeing you!</p>`,
-    text: `Your booking on ${appointment.date} at ${appointment.startTime} is confirmed.`,
-  });
+// Branded confirmation (emails/appointmentEmails.js) — date/time, services, stylist,
+// location, a receipt with any discount/points/gift-card credits, and the salon policies.
+// A failure building or sending it must never undo a confirmed, paid booking, so it's
+// logged and swallowed here (sendMail itself already swallows provider failures).
+async function sendBookingConfirmationEmail(appointment, payment) {
+  try {
+    const identity = appointment.userId
+      ? await usersCollection().findOne({ _id: appointment.userId })
+      : appointment.guestInfo;
+    const to = identity?.email;
+    if (!to) return;
+    const isGuest = !appointment.userId;
+
+    const [settings, services, employee] = await Promise.all([
+      getSettings(),
+      (async () => (await servicesCollection().find({ _id: { $in: appointment.serviceIds } })).toArray())(),
+      appointment.employeeId ? employeesCollection().findOne({ _id: appointment.employeeId }) : null,
+    ]);
+    const servicesById = new Map(services.map((s) => [String(s._id), s]));
+    const pointsEarned = isGuest ? 0 : Math.floor(((payment?.amountCents ?? 0) * settings.loyalty.pointsPerRand) / 100);
+
+    const email = buildBookingConfirmationEmail({
+      appointment,
+      firstName: isGuest ? identity.name : identity.firstName,
+      services: appointment.serviceIds.map((id) => servicesById.get(String(id))).filter(Boolean),
+      stylistName: employee?.name ?? null,
+      settings,
+      startsAt: toInstant(appointment.date, appointment.startTime),
+      isGuest,
+      clientUrl: env.CLIENT_URL,
+      payment,
+      pointsEarned,
+    });
+    await sendMail({ to, subject: email.subject, html: email.html, text: email.text, replyTo: settings.contact?.email || undefined });
+  } catch (err) {
+    logger.error({ err, appointmentId: String(appointment._id) }, 'Failed to build/send booking confirmation email');
+  }
 }
 
 // §4.7 — the redeemable code is delivered by email (both to the purchaser and, if a
 // gift, to the recipient) regardless of whether the purchaser is logged in — unlike a
 // booking confirmation, there's no adequate fallback in-app-only delivery for a code
-// that needs to be handed to someone else.
+// that needs to be handed to someone else. Each gets wording written for them
+// (emails/giftCardEmail.js): a receipt for the buyer, a "you've received a gift" for the recipient.
 async function sendGiftCardEmail(giftCard) {
-  const recipients = new Set([giftCard.purchaserEmail, giftCard.recipientEmail].filter(Boolean));
-  const amountLabel = `R${(giftCard.balanceCents / 100).toFixed(2)}`;
-  await Promise.all(
-    [...recipients].map((to) =>
-      sendMail({
-        to,
-        subject: `Your NailsByMandisa gift card — ${amountLabel}`,
-        html: `<p>Here is your NailsByMandisa gift card for ${amountLabel}.</p><p style="font-size:20px;font-weight:bold;">${giftCard.code}</p><p>Redeem it against any booking's deposit.</p>`,
-        text: `Your NailsByMandisa gift card for ${amountLabel}: ${giftCard.code}. Redeem it against any booking's deposit.`,
+  try {
+    const settings = await getSettings();
+    const purchaser = giftCard.purchaserEmail;
+    const recipient = giftCard.recipientEmail && giftCard.recipientEmail !== purchaser ? giftCard.recipientEmail : null;
+    const sends = [
+      purchaser ? [purchaser, 'purchaser'] : null,
+      recipient ? [recipient, 'recipient'] : null,
+    ].filter(Boolean);
+    await Promise.all(
+      sends.map(([to, audience]) => {
+        const email = buildGiftCardEmail({ giftCard, audience, settings, clientUrl: env.CLIENT_URL });
+        return sendMail({ to, subject: email.subject, html: email.html, text: email.text, replyTo: settings.contact?.email || undefined });
       })
-    )
-  );
+    );
+  } catch (err) {
+    logger.error({ err, giftCardId: String(giftCard._id) }, 'Failed to build/send gift card email');
+  }
 }
 
 // §4.7 — build it fully: a real purchase flow (choose amount, pay via Yoco, code emailed
@@ -513,7 +548,7 @@ async function confirmAppointmentForPaidDeposit(updated) {
 
   const appointment = result.appointment;
 
-  await sendBookingConfirmationEmail(appointment);
+  await sendBookingConfirmationEmail(appointment, updated);
   if (appointment.userId) {
     await createClientNotification({
       userId: appointment.userId,

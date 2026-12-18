@@ -7,7 +7,7 @@ import { appointmentsCollection } from '../models/appointments.js';
 import { usersCollection } from '../models/users.js';
 import { validate } from '../middleware/validate.js';
 import { authenticate, optionalAuthenticate, requirePermissionOrStaffSelf } from '../middleware/auth.js';
-import { checkoutLimiter } from '../middleware/rateLimit.js';
+import { checkoutLimiter, paymentStatusLimiter } from '../middleware/rateLimit.js';
 import { PERMISSIONS, ROLES, PAGINATION, ANY_AVAILABLE_EMPLOYEE } from '../config/constants.js';
 import { badRequest, forbidden } from '../utils/AppError.js';
 import { ObjectId } from 'mongodb';
@@ -219,7 +219,7 @@ router.get('/:id', authenticate, async (req, res, next) => {
 // than locking the appointment's rightful owner out of their own confirmation page — is
 // the same ID-as-bearer-token model payments.js's redirect route already uses (an
 // appointment ID isn't guessable ahead of a real checkout).
-router.post('/:id/check-payment', optionalAuthenticate, checkoutLimiter, async (req, res, next) => {
+router.post('/:id/check-payment', optionalAuthenticate, paymentStatusLimiter, async (req, res, next) => {
   try {
     const appointment = await bookingService.getAppointment(req.params.id);
     const isMismatchedLoggedInUser = req.user && req.user.role !== ROLES.ADMIN && String(appointment.userId) !== String(req.user._id);

@@ -7,7 +7,7 @@ import { verifyAndParseWebhook, WebhookVerificationError } from '../config/yocoC
 import { paymentsCollection } from '../models/payments.js';
 import { validate } from '../middleware/validate.js';
 import { authenticate, optionalAuthenticate, requirePermission } from '../middleware/auth.js';
-import { checkoutLimiter } from '../middleware/rateLimit.js';
+import { checkoutLimiter, paymentStatusLimiter } from '../middleware/rateLimit.js';
 import { PERMISSIONS, PAGINATION } from '../config/constants.js';
 import { env } from '../config/env.js';
 
@@ -72,7 +72,7 @@ router.post(
 // the reconcile fails for any reason, the frontend's own poll (and the cron sweep) still
 // cover it. No auth — same as the confirmation page itself, since guests use this too
 // and the appointment ID isn't guessable ahead of a real checkout.
-router.get('/redirect/:appointmentId', checkoutLimiter, async (req, res) => {
+router.get('/redirect/:appointmentId', paymentStatusLimiter, async (req, res) => {
   try {
     await paymentsService.reconcilePendingPayment({ appointmentId: req.params.appointmentId });
   } catch (err) {

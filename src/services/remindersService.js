@@ -2,6 +2,9 @@ import { ObjectId } from 'mongodb';
 import { appointmentsCollection } from '../models/appointments.js';
 import { usersCollection } from '../models/users.js';
 import { servicesCollection } from '../models/services.js';
+import { employeesCollection } from '../models/employees.js';
+import { buildAppointmentReminderEmail } from '../emails/appointmentEmails.js';
+import { paymentsCollection } from '../models/payments.js';
 import { APPOINTMENT_STATUS } from '../config/constants.js';
 import { getSettings } from './settingsService.js';
 import { sendMail } from '../config/mailer.js';
@@ -43,16 +46,21 @@ export async function sendDueReminders() {
 
   const userIds = [...new Set(due.filter((a) => a.userId).map((a) => String(a.userId)))];
   const serviceIds = [...new Set(due.flatMap((a) => a.serviceIds.map(String)))];
-  const [users, services] = await Promise.all([
-    userIds.length
-      ? (await usersCollection().find({ _id: { $in: userIds.map((id) => new ObjectId(id)) } })).toArray()
-      : Promise.resolve([]),
-    serviceIds.length
-      ? (await servicesCollection().find({ _id: { $in: serviceIds.map((id) => new ObjectId(id)) } })).toArray()
-      : Promise.resolve([]),
+  const employeeIds = [...new Set(due.filter((a) => a.employeeId).map((a) => String(a.employeeId)))];
+  const byIds = async (collection, ids) =>
+    ids.length ? (await collection.find({ _id: { $in: ids.map((id) => new ObjectId(id)) } })).toArray() : [];
+  // Payments let the email show the true balance (e.g. zero after a full in-salon payment).
+  const paymentIds = [...new Set(due.filter((a) => a.paymentId).map((a) => String(a.paymentId)))];
+  const [users, services, employees, payments] = await Promise.all([
+    byIds(usersCollection(), userIds),
+    byIds(servicesCollection(), serviceIds),
+    byIds(employeesCollection(), employeeIds),
+    byIds(paymentsCollection(), paymentIds),
   ]);
   const usersById = new Map(users.map((u) => [String(u._id), u]));
   const servicesById = new Map(services.map((s) => [String(s._id), s]));
+  const employeesById = new Map(employees.map((e) => [String(e._id), e]));
+  const paymentsById = new Map(payments.map((p) => [String(p._id), p]));
 
   let sent = 0;
   for (const appointment of due) {
@@ -70,18 +78,27 @@ export async function sendDueReminders() {
     const to = identity?.email;
     if (!to) continue;
     const firstName = isGuest ? identity.name : identity.firstName;
-    const serviceNames = appointment.serviceIds.map((id) => servicesById.get(String(id))?.name).filter(Boolean).join(', ');
-    const serviceLabel = serviceNames ? ` (${serviceNames})` : '';
-    const manageLine = isGuest
-      ? `Need to reschedule or cancel? Call or WhatsApp us at ${settings.contact.whatsapp}.`
-      : `Need to reschedule or cancel? Manage it from your account: <a href="${env.CLIENT_URL}/account/bookings">${env.CLIENT_URL}/account/bookings</a>`;
+
+    const email = buildAppointmentReminderEmail({
+      appointment,
+      firstName,
+      services: appointment.serviceIds.map((id) => servicesById.get(String(id))).filter(Boolean),
+      stylistName: employeesById.get(String(appointment.employeeId))?.name ?? null,
+      settings,
+      startsAt: toInstant(appointment.date, appointment.startTime),
+      isGuest,
+      clientUrl: env.CLIENT_URL,
+      payment: appointment.paymentId ? paymentsById.get(String(appointment.paymentId)) ?? null : null,
+    });
 
     // eslint-disable-next-line no-await-in-loop -- see above
     await sendMail({
       to,
-      subject: `Reminder: your NailsByMandisa appointment on ${appointment.date}`,
-      html: `<p>Hi ${firstName || 'there'},</p><p>This is a reminder that your appointment${serviceLabel} is coming up on ${appointment.date} at ${appointment.startTime}.</p><p>${manageLine}</p>`,
-      text: `Reminder: your appointment${serviceLabel} is on ${appointment.date} at ${appointment.startTime}.`,
+      subject: email.subject,
+      html: email.html,
+      text: email.text,
+      // Replies reach the salon inbox rather than the sending address.
+      replyTo: settings.contact?.email || undefined,
     });
     sent += 1;
   }

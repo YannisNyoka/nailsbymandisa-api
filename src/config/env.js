@@ -82,7 +82,13 @@ const envSchema = z
     CLOUDINARY_API_KEY: z.string().optional().or(z.literal('')),
     CLOUDINARY_API_SECRET: z.string().optional().or(z.literal('')),
 
-    LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+    // How many reverse-proxy hops sit in front of the API (express 'trust proxy'), so
+    // req.ip — what the rate limiters fall back to — is the real customer, not a proxy.
+    // Defaults to 1 (Render's load balancer). If the "Rate limit hit" log lines show many
+    // unrelated customers with the same `ip`, raise this to match the X-Forwarded-For chain.
+    TRUST_PROXY: z.coerce.number().int().min(0).max(5).default(1),
+
+    LOG_LEVEL:z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
   })
   .superRefine((val, ctx) => {
     if (val.NODE_ENV === 'production') {
